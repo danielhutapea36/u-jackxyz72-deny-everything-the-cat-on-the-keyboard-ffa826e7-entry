@@ -1,149 +1,123 @@
 #!/usr/bin/env python3
 """Deny Everything: The Cat on the Keyboard.
 
-Entry runner for the make.fun bounty of the same name. The artwork
-lives in ``image.jpg`` next to this file; running the script copies
-it byte-for-byte to the output path (``/output/entry.png`` by
-default, or ``$OUTPUT_PATH`` when set) after proving it is exactly
-the picture the bounty gate wants: the right SHA-256, a real JPEG,
-1024x1024 pixels, and no larger than 1 MiB.
+Entry program for the make.fun image bounty. It copies ``image.jpg``
+byte-identically to ``/output/entry.png`` after verifying the gate:
 
-Standard library only. No decoding, no re-encoding, no surprises:
-the bytes that leave are the bytes that arrived.
+- the file is a whole JPEG (SOI magic, EOI marker at the end),
+- it is exactly 1024x1024 (dimensions read from the SOF marker),
+- it is at most 1 MiB,
+- its SHA-256 matches the verified source bytes.
+
+After writing, the output is read back and its hash is checked again
+against the source, so the file on disk is proven identical.
+
+Standard library only. No network, no clock, no randomness.
 """
 
 import hashlib
 import os
 import sys
 
-SOURCE_NAME = "image.jpg"
-EXPECTED_SHA256 = "6550c5a46c4ea6c0e60e6bf1544f2c32ea25f14baa5517e55415addfa457e9c7"
-EXPECTED_WIDTH = 1024
-EXPECTED_HEIGHT = 1024
+HERE = os.path.dirname(os.path.abspath(__file__))
+SOURCE = os.path.join(HERE, "image.jpg")
+OUTPUT = "/output/entry.png"
+
 MAX_BYTES = 1_048_576
-JPEG_SOI = b"\xff\xd8\xff"
+EXPECT_WIDTH = 1024
+EXPECT_HEIGHT = 1024
+EXPECT_SHA256 = "6550c5a46c4ea6c0e60e6bf1544f2c32ea25f14baa5517e55415addfa457e9c7"
 
-# Start-of-frame markers that carry width and height (baseline,
-# extended, progressive and friends; lossless and arithmetic SOFs
-# included, DHT/DAC-style markers excluded on purpose).
-SOF_MARKERS = frozenset(
-    [0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
-     0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF]
-)
+JPEG_SOI = b"\xff\xd8"
+JPEG_EOI = b"\xff\xd9"
 
 
-def die(message):
-    """Print a plain error and stop with a non-zero exit."""
-    print(f"error: {message}", file=sys.stderr)
-    raise SystemExit(1)
+def sha256_hex(data):
+    return hashlib.sha256(data).hexdigest()
 
 
-def source_path():
-    """Absolute path of the artwork shipped with this entry."""
-    here = os.path.dirname(os.path.abspath(__file__))
-    return os.path.join(here, SOURCE_NAME)
+def sof_dimensions(payload):
+    """Return (width, height) from one SOF segment payload, or None.
 
-
-def output_path():
-    """Where the verified copy goes."""
-    return os.environ.get("OUTPUT_PATH", "/output/entry.png")
-
-
-def load_image():
-    """Read the artwork, or stop with a clear message."""
-    path = source_path()
-    try:
-        with open(path, "rb") as handle:
-            return handle.read()
-    except OSError as exc:
-        die(f"cannot read {path}: {exc}")
-
-
-def check_digest(data):
-    """Refuse anything that is not the exact approved picture."""
-    digest = hashlib.sha256(data).hexdigest()
-    if digest != EXPECTED_SHA256:
-        die(f"sha256 mismatch: got {digest}, want {EXPECTED_SHA256}")
-    return digest
-
-
-def check_magic(data):
-    """Refuse anything that does not open with the JPEG SOI bytes."""
-    if data[:3] != JPEG_SOI:
-        die("not a JPEG: missing SOI marker")
-
-
-def check_trailer(data):
-    """Refuse a JPEG that does not end with the EOI marker."""
-    if data[-2:] != b"\xff\xd9":
-        die("not a complete JPEG: missing EOI marker at the end")
+    Payload layout: precision (1 byte), height (2, big-endian),
+    width (2, big-endian), then one 3-byte component spec each.
+    """
+    if len(payload) < 5:
+        return None
+    height = (payload[1] << 8) | payload[2]
+    width = (payload[3] << 8) | payload[4]
+    return (width, height)
 
 
 def jpeg_dimensions(data):
-    """Walk the JPEG marker chain and read width/height from SOF."""
+    """Return (width, height) from the first SOF marker, or None.
+
+    Walks the JPEG marker segments. Markers without a length field
+    (standalone markers such as RSTn, SOI, EOI, TEM) are skipped with
+    no payload. The scan stops at SOS: dimensions live before it.
+    """
+    if len(data) < 4 or data[:2] != JPEG_SOI:
+        return None
     pos = 2
     while pos + 4 <= len(data):
         if data[pos] != 0xFF:
-            die(f"bad marker prefix at offset {pos}")
+            return None
         marker = data[pos + 1]
-        if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+        if marker == 0xD9:  # EOI
+            return None
+        if marker == 0xDA:  # SOS: scan data follows, no dimensions after
+            return None
+        if marker == 0x01 or 0xD0 <= marker <= 0xD7:
             pos += 2
             continue
-        size = (data[pos + 2] << 8) | data[pos + 3]
-        if size < 2 or pos + 2 + size > len(data):
-            die(f"truncated JPEG segment at offset {pos}")
-        if marker in SOF_MARKERS:
-            segment = data[pos + 4:pos + 2 + size]
-            height = (segment[1] << 8) | segment[2]
-            width = (segment[3] << 8) | segment[4]
-            return width, height
-        pos += 2 + size
-    die("no SOF marker found in JPEG")
+        seg_len = (data[pos + 2] << 8) | data[pos + 3]
+        if seg_len < 2 or pos + 2 + seg_len > len(data):
+            return None
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                      0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            return sof_dimensions(data[pos + 4:pos + 2 + seg_len])
+        pos += 2 + seg_len
+    return None
 
 
-def check_gate(data):
-    """Apply the bounty gate: format, size in pixels, size in bytes."""
-    check_magic(data)
-    check_trailer(data)
-    width, height = jpeg_dimensions(data)
-    if (width, height) != (EXPECTED_WIDTH, EXPECTED_HEIGHT):
-        die(f"dimensions {width}x{height}, want "
-            f"{EXPECTED_WIDTH}x{EXPECTED_HEIGHT}")
+def check_source(data):
+    """Validate the source bytes against the gate. Raises on failure."""
     if len(data) > MAX_BYTES:
-        die(f"image is {len(data)} bytes, over the {MAX_BYTES} byte cap")
-    return width, height
-
-
-def write_output(data, digest):
-    """Write the verified bytes, then re-read and prove they landed.
-
-    The output folder is created when it does not exist yet, so the
-    script works on a fresh machine as well as in the test sandbox.
-    """
-    dest = output_path()
-    folder = os.path.dirname(dest)
-    if folder:
-        os.makedirs(folder, exist_ok=True)
-    try:
-        with open(dest, "wb") as handle:
-            handle.write(data)
-        with open(dest, "rb") as handle:
-            written = handle.read()
-    except OSError as exc:
-        die(f"cannot write {dest}: {exc}")
-    if hashlib.sha256(written).hexdigest() != digest:
-        die(f"written file {dest} does not match the verified digest")
-    return dest
+        raise SystemExit(
+            "gate: image is %d bytes, over the 1 MiB cap" % len(data))
+    if len(data) < 4 or data[:2] != JPEG_SOI:
+        raise SystemExit("gate: not a JPEG (missing SOI magic)")
+    if not data.endswith(JPEG_EOI):
+        raise SystemExit("gate: not a whole JPEG (missing EOI marker)")
+    if sha256_hex(data) != EXPECT_SHA256:
+        raise SystemExit("gate: source bytes do not match the verified hash")
+    dims = jpeg_dimensions(data)
+    if dims is None:
+        raise SystemExit("gate: no SOF marker found, cannot read dimensions")
+    width, height = dims
+    if (width, height) != (EXPECT_WIDTH, EXPECT_HEIGHT):
+        raise SystemExit(
+            "gate: dimensions are %dx%d, need %dx%d"
+            % (width, height, EXPECT_WIDTH, EXPECT_HEIGHT))
+    return dims
 
 
 def main():
-    data = load_image()
-    digest = check_digest(data)
-    width, height = check_gate(data)
-    dest = write_output(data, digest)
-    print(f"wrote {dest}: {len(data)} bytes, "
-          f"{width}x{height} JPEG, sha256 {digest}")
+    with open(SOURCE, "rb") as fh:
+        data = fh.read()
+    check_source(data)
+    os.makedirs(os.path.dirname(OUTPUT), exist_ok=True)
+    with open(OUTPUT, "wb") as fh:
+        fh.write(data)
+    with open(OUTPUT, "rb") as fh:
+        written = fh.read()
+    if sha256_hex(written) != sha256_hex(data):
+        raise SystemExit("gate: output does not match the source after write")
+    print("wrote %s (%d bytes, %dx%d, sha256 %s)"
+          % (OUTPUT, len(written), EXPECT_WIDTH, EXPECT_HEIGHT,
+             sha256_hex(written)))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

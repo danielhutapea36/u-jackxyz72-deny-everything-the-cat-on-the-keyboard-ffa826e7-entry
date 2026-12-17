@@ -1,118 +1,109 @@
 #!/usr/bin/env python3
-"""Local checks for the Deny Everything: The Cat on the Keyboard entry.
+"""Local gate tests for the Cat on the Keyboard entry.
 
-Three checks, each run against the real ``main.py`` in a throwaway
-folder so nothing here depends on ``/output`` existing:
+Three checks, run with ``python3 test_entry.py`` from this directory:
 
-1. Determinism — running the entry three times in a row produces
-   byte-identical output every time.
-2. Fidelity — the output file exists and its SHA-256 matches the
-   artwork shipped in ``image.jpg``.
-3. Gate — the output is a complete JPEG, 1024x1024, no bigger than
-   1 MiB, and it ends with the EOI marker.
-
-Run with: ``python3 test_entry.py``
+1. determinism — running main.py three times writes the same bytes;
+2. output exists and its SHA-256 matches the source image;
+3. the output is a valid whole JPEG, 1024x1024, at most 1 MiB,
+   with SOI magic and an EOI marker.
 """
 
 import hashlib
 import os
 import subprocess
 import sys
-import tempfile
-import unittest
-from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-MAIN = HERE / "main.py"
-SOURCE = HERE / "image.jpg"
-EXPECTED_SHA256 = "6550c5a46c4ea6c0e60e6bf1544f2c32ea25f14baa5517e55415addfa457e9c7"
-EXPECTED_SIZE = 326_936
-EXPECTED_WIDTH = 1024
-EXPECTED_HEIGHT = 1024
+HERE = os.path.dirname(os.path.abspath(__file__))
+SOURCE = os.path.join(HERE, "image.jpg")
+OUTPUT = "/output/entry.png"
+EXPECT_SHA256 = "6550c5a46c4ea6c0e60e6bf1544f2c32ea25f14baa5517e55415addfa457e9c7"
 MAX_BYTES = 1_048_576
 
-# Frame markers whose segment body starts with one precision byte
-# and then height and width as two big-endian words each.
-SOF_MARKERS = frozenset(
-    [0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
-     0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF]
-)
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 16), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
-def run_entry(out_path):
-    """Execute main.py once, pointing its output at ``out_path``."""
-    env = dict(os.environ, OUTPUT_PATH=str(out_path))
-    return subprocess.run(
-        [sys.executable, str(MAIN)],
-        env=env, capture_output=True, text=True, timeout=60,
-    )
+def run_main():
+    proc = subprocess.run(
+        [sys.executable, os.path.join(HERE, "main.py")],
+        capture_output=True, text=True, cwd=HERE)
+    if proc.returncode != 0:
+        raise AssertionError(
+            "main.py exited %d: %s" % (proc.returncode, proc.stderr.strip()))
+    return proc.stdout.strip()
 
 
-def sha256_of(path):
-    """Hex digest of a file's contents."""
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
-
-
-def jpeg_size(data):
-    """Width and height from the first SOF segment, stdlib only."""
+def jpeg_dimensions(data):
+    """(width, height) from the first SOF marker, or None."""
+    if len(data) < 4 or data[:2] != b"\xff\xd8":
+        return None
     pos = 2
     while pos + 4 <= len(data):
         if data[pos] != 0xFF:
-            raise ValueError(f"bad marker prefix at offset {pos}")
+            return None
         marker = data[pos + 1]
-        if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+        if marker in (0xD9, 0xDA):
+            return None
+        if marker == 0x01 or 0xD0 <= marker <= 0xD7:
             pos += 2
             continue
-        size = (data[pos + 2] << 8) | data[pos + 3]
-        if marker in SOF_MARKERS:
-            body = data[pos + 4:pos + 2 + size]
-            height = (body[1] << 8) | body[2]
-            width = (body[3] << 8) | body[4]
-            return width, height
-        pos += 2 + size
-    raise ValueError("no SOF marker found")
+        seg_len = (data[pos + 2] << 8) | data[pos + 3]
+        if seg_len < 2 or pos + 2 + seg_len > len(data):
+            return None
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                      0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            payload = data[pos + 4:pos + 2 + seg_len]
+            if len(payload) < 5:
+                return None
+            return ((payload[3] << 8) | payload[4],
+                    (payload[1] << 8) | payload[2])
+        pos += 2 + seg_len
+    return None
 
 
-class EntryTests(unittest.TestCase):
-    def test_deterministic_over_three_runs(self):
-        """Three runs, three identical files, no drift at all."""
-        with tempfile.TemporaryDirectory() as tmp:
-            digests = []
-            for n in range(3):
-                target = Path(tmp) / f"run-{n}.png"
-                result = run_entry(target)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                digests.append(sha256_of(target))
-            self.assertEqual(len(set(digests)), 1,
-                             f"runs disagree: {digests}")
-            self.assertEqual(digests[0], EXPECTED_SHA256)
+def test_determinism():
+    hashes = []
+    for _ in range(3):
+        run_main()
+        hashes.append(sha256_file(OUTPUT))
+    assert len(set(hashes)) == 1, "output differs between runs: %r" % hashes
+    assert hashes[0] == EXPECT_SHA256, "output hash is not the source hash"
 
-    def test_output_exists_and_matches_source(self):
-        """The copy exists, is the right size, and is byte-identical."""
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "entry.png"
-            result = run_entry(target)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertTrue(target.is_file(), "no output file was written")
-            self.assertEqual(target.stat().st_size, EXPECTED_SIZE)
-            self.assertEqual(sha256_of(target), EXPECTED_SHA256)
-            self.assertEqual(sha256_of(target), sha256_of(SOURCE))
 
-    def test_jpeg_gate(self):
-        """Magic, dimensions, byte cap and EOI trailer all hold."""
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "entry.png"
-            result = run_entry(target)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            data = target.read_bytes()
-            self.assertTrue(data.startswith(b"\xff\xd8\xff"),
-                            "missing JPEG SOI marker")
-            self.assertEqual(jpeg_size(data),
-                             (EXPECTED_WIDTH, EXPECTED_HEIGHT))
-            self.assertLessEqual(len(data), MAX_BYTES)
-            self.assertTrue(data.endswith(b"\xff\xd9"),
-                            "missing JPEG EOI marker")
+def test_output_matches_source():
+    run_main()
+    assert os.path.exists(OUTPUT), "no output file"
+    assert sha256_file(OUTPUT) == sha256_file(SOURCE), \
+        "output bytes differ from the source image"
+
+
+def test_valid_jpeg():
+    run_main()
+    with open(OUTPUT, "rb") as fh:
+        data = fh.read()
+    assert len(data) <= MAX_BYTES, "output is %d bytes, over 1 MiB" % len(data)
+    assert data[:2] == b"\xff\xd8", "missing SOI magic"
+    assert data.endswith(b"\xff\xd9"), "missing EOI marker"
+    assert jpeg_dimensions(data) == (1024, 1024), \
+        "dimensions are not 1024x1024"
+
+
+def main():
+    tests = [test_determinism, test_output_matches_source, test_valid_jpeg]
+    passed = 0
+    for test in tests:
+        test()
+        passed += 1
+        print("PASS %s" % test.__name__)
+    print("%d/%d pass" % (passed, len(tests)))
+    return 0
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    sys.exit(main())
